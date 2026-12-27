@@ -24,8 +24,6 @@
 #   - support packages (dynamips, vpcs, ubridge, gns3-iou) come from the GNS3 PPA
 #   - GNS3 >= 3.x: the server itself is installed with pip into
 #     /home/gns3/.venv/gns3server-venv, exactly like on the GNS3 VM
-#   - GNS3 2.2.x (--version 2.2): the server is installed as deb packages from
-#     the v2 PPA, for users not ready to migrate to 3.x
 #   - QEMU, Docker and the rest of the dependency set are installed explicitly
 #
 # The script is self-contained: all configuration files are generated inline
@@ -42,8 +40,7 @@
 
 function help {
   echo "Usage:" >&2
-  echo "--version <2.2|3>: Install GNS3 2.2.x from the v2 PPA (default: 3, installed with pip)" >&2
-  echo "--server-version <x.y.z>: Install a specific gns3-server release from PyPI (GNS3 3.x only)" >&2
+  echo "--server-version <x.y.z>: Install a specific gns3-server release from PyPI (default: latest stable 3.x)" >&2
   echo "--with-openvpn: Install OpenVPN" >&2
   echo "--with-iou: Install IOU support" >&2
   echo "--with-i386-repository: Add the i386 repositories required by IOU i386 images. This is not needed for recent x86_64 IOU images." >&2
@@ -61,9 +58,6 @@ function log {
 # Exit immediately if a command exits with a non-zero status.
 set -e
 
-# Default: install GNS3 3.x
-GNS3_VERSION="3"
-
 # Read the options
 USE_VPN=0
 USE_IOU=0
@@ -74,7 +68,7 @@ UNSTABLE=0
 CUSTOM_REPOSITORY=""
 SERVER_RELEASE=""
 
-TEMP=`getopt -o h --long version:,server-version:,with-openvpn,with-iou,with-i386-repository,without-kvm,without-system-upgrade,unstable,custom-repository:,help -n 'remote-install.sh' -- "$@"`
+TEMP=`getopt -o h --long server-version:,with-openvpn,with-iou,with-i386-repository,without-kvm,without-system-upgrade,unstable,custom-repository:,help -n 'remote-install.sh' -- "$@"`
 if [ $? != 0 ]
 then
   help
@@ -85,10 +79,6 @@ eval set -- "$TEMP"
 # extract options and their arguments into variables.
 while true ; do
     case "$1" in
-        --version)
-          GNS3_VERSION="$2"
-          shift 2
-          ;;
         --server-version)
           SERVER_RELEASE="$2"
           shift 2
@@ -152,18 +142,6 @@ UBUNTU_CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENA
 GNS3_SERIES="3"
 PYPI_GNS3SERVER_JSON_URL="https://pypi.org/pypi/gns3-server/json"
 
-if [ "$GNS3_VERSION" != "2.2" ] && [ "$GNS3_VERSION" != "3" ]
-then
-  echo "Unsupported GNS3 version: $GNS3_VERSION (supported: 2.2, 3)"
-  exit 1
-fi
-
-if [ -n "$SERVER_RELEASE" ] && [ "$GNS3_VERSION" == "2.2" ]
-then
-  echo "--server-version can only be used with GNS3 3.x"
-  exit 1
-fi
-
 export DEBIAN_FRONTEND="noninteractive"
 
 log "Updating system packages, installing curl and ca-certificates"
@@ -212,21 +190,11 @@ if [ -n "$CUSTOM_REPOSITORY" ]
 then
   GNS3_PPA_URI="$CUSTOM_REPOSITORY"
 else
-  if [ "$GNS3_VERSION" == "2.2" ]
+  if [ $UNSTABLE == 1 ]
   then
-    if [ $UNSTABLE == 1 ]
-    then
-      GNS3_PPA_URI="https://ppa.launchpadcontent.net/gns3/unstable/ubuntu"
-    else
-      GNS3_PPA_URI="https://ppa.launchpadcontent.net/gns3/ppa/ubuntu"
-    fi
+    GNS3_PPA_URI="https://ppa.launchpadcontent.net/gns3/unstable-v3/ubuntu"
   else
-    if [ $UNSTABLE == 1 ]
-    then
-      GNS3_PPA_URI="https://ppa.launchpadcontent.net/gns3/unstable-v3/ubuntu"
-    else
-      GNS3_PPA_URI="https://ppa.launchpadcontent.net/gns3/ppa-v3/ubuntu"
-    fi
+    GNS3_PPA_URI="https://ppa.launchpadcontent.net/gns3/ppa-v3/ubuntu"
   fi
 fi
 
@@ -422,76 +390,70 @@ usermod -aG ubridge gns3
 ## GNS3 server installation ##
 ####################################
 
-if [ "$GNS3_VERSION" == "3" ]
+log "Installing GNS3 server with pip (GNS3 VM mechanism)"
+
+# Install jq to query the PyPI metadata
+apt-get install -y jq
+
+if [ -z "$SERVER_RELEASE" ]
 then
-  log "Installing GNS3 server ${GNS3_SERIES} with pip (GNS3 VM mechanism)"
-
-  # Install jq to query the PyPI metadata
-  apt-get install -y jq
-
+  log "Detecting the latest stable GNS3 ${GNS3_SERIES} release on PyPI"
+  SERVER_RELEASE=$(curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 30 "$PYPI_GNS3SERVER_JSON_URL" | jq -r '.releases | keys | .[]' | grep -E "^${GNS3_SERIES//./\\.}" | grep -v '[abrd]' | sort -V | tail -n 1) || true
   if [ -z "$SERVER_RELEASE" ]
   then
-    log "Detecting the latest stable GNS3 ${GNS3_SERIES} release on PyPI"
-    SERVER_RELEASE=$(curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 30 "$PYPI_GNS3SERVER_JSON_URL" | jq -r '.releases | keys | .[]' | grep -E "^${GNS3_SERIES//./\\.}" | grep -v '[abrd]' | sort -V | tail -n 1) || true
-    if [ -z "$SERVER_RELEASE" ]
-    then
-      echo "Could not detect the latest stable GNS3 ${GNS3_SERIES} release on PyPI, use --server-version to force one" >&2
-      exit 1
-    fi
+    echo "Could not detect the latest stable GNS3 ${GNS3_SERIES} release on PyPI, use --server-version to force one" >&2
+    exit 1
   fi
-
-  # Create the virtual environment for gns3server (same path as on the GNS3 VM)
-  if [ ! -d "/home/gns3/.venv/gns3server-venv" ]
-  then
-    python3 -m venv /home/gns3/.venv/gns3server-venv
-  fi
-
-  source /home/gns3/.venv/gns3server-venv/bin/activate
-
-  if [ -n "$HTTP_PROXY" ] || [ -n "$HTTPS_PROXY" ]
-  then
-    PIP_PROXY="--proxy ${HTTP_PROXY:-${HTTPS_PROXY}}"
-  else
-    PIP_PROXY=""
-  fi
-
-  log "Installing gns3-server ${SERVER_RELEASE} from PyPI"
-  python3 -m pip install --upgrade $PIP_PROXY pip wheel setuptools
-  # [ai-features] is available on all recent releases, fall back to the base
-  # package if the extra does not exist for the requested version
-  python3 -m pip install $PIP_PROXY "gns3-server[ai-features]==${SERVER_RELEASE}" || \
-    python3 -m pip install $PIP_PROXY "gns3-server==${SERVER_RELEASE}"
-  chown -R gns3:gns3 /home/gns3/.venv
-
-  # Install websocat (not packaged in Ubuntu): use the upstream static musl
-  # binary from GitHub releases (same as the GNS3 VM)
-  WEBSOCAT_VERSION="1.14.1"
-  case "$ARCH" in
-    amd64)
-      WEBSOCAT_TARGET="x86_64-unknown-linux-musl"
-      WEBSOCAT_SHA256="66f8dd3a0394761556339117f8bb5123bddefd44e087af2a72ec22b0bd08d514"
-      ;;
-    arm64)
-      WEBSOCAT_TARGET="aarch64-unknown-linux-musl"
-      WEBSOCAT_SHA256="711a69576a2ff473fb01a90ffafb571c2ed019e55479d7ae71b12c2eadeb7011"
-      ;;
-    *)
-      echo "Unsupported architecture for websocat: $ARCH" >&2
-      exit 1
-      ;;
-  esac
-  WEBSOCAT_URL="https://github.com/vi/websocat/releases/download/v${WEBSOCAT_VERSION}/websocat.${WEBSOCAT_TARGET}"
-  WEBSOCAT_TMP="$(mktemp)"
-  trap 'rm -f "${WEBSOCAT_TMP}"' EXIT
-  curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 30 "${WEBSOCAT_URL}" -o "${WEBSOCAT_TMP}"
-  echo "${WEBSOCAT_SHA256}  ${WEBSOCAT_TMP}" | sha256sum -c -
-  install -m 0755 -o root -g root "${WEBSOCAT_TMP}" /usr/local/bin/websocat
-  rm -f "${WEBSOCAT_TMP}"
-  trap - EXIT
-else
-  log "Installing GNS3 2.2 from the v2 PPA"
-  apt-get install -y gns3-server
 fi
+
+# Create the virtual environment for gns3server (same path as on the GNS3 VM)
+if [ ! -d "/home/gns3/.venv/gns3server-venv" ]
+then
+  python3 -m venv /home/gns3/.venv/gns3server-venv
+fi
+
+source /home/gns3/.venv/gns3server-venv/bin/activate
+
+if [ -n "$HTTP_PROXY" ] || [ -n "$HTTPS_PROXY" ]
+then
+  PIP_PROXY="--proxy ${HTTP_PROXY:-${HTTPS_PROXY}}"
+else
+  PIP_PROXY=""
+fi
+
+log "Installing gns3-server ${SERVER_RELEASE} from PyPI"
+python3 -m pip install --upgrade $PIP_PROXY pip wheel setuptools
+# [ai-features] is available on all recent releases, fall back to the base
+# package if the extra does not exist for the requested version
+python3 -m pip install $PIP_PROXY "gns3-server[ai-features]==${SERVER_RELEASE}" || \
+  python3 -m pip install $PIP_PROXY "gns3-server==${SERVER_RELEASE}"
+chown -R gns3:gns3 /home/gns3/.venv
+
+# Install websocat (not packaged in Ubuntu): use the upstream static musl
+# binary from GitHub releases (same as the GNS3 VM)
+WEBSOCAT_VERSION="1.14.1"
+case "$ARCH" in
+  amd64)
+    WEBSOCAT_TARGET="x86_64-unknown-linux-musl"
+    WEBSOCAT_SHA256="66f8dd3a0394761556339117f8bb5123bddefd44e087af2a72ec22b0bd08d514"
+    ;;
+  arm64)
+    WEBSOCAT_TARGET="aarch64-unknown-linux-musl"
+    WEBSOCAT_SHA256="711a69576a2ff473fb01a90ffafb571c2ed019e55479d7ae71b12c2eadeb7011"
+    ;;
+  *)
+    echo "Unsupported architecture for websocat: $ARCH" >&2
+    exit 1
+    ;;
+esac
+WEBSOCAT_URL="https://github.com/vi/websocat/releases/download/v${WEBSOCAT_VERSION}/websocat.${WEBSOCAT_TARGET}"
+WEBSOCAT_TMP="$(mktemp)"
+trap 'rm -f "${WEBSOCAT_TMP}"' EXIT
+curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 30 "${WEBSOCAT_URL}" -o "${WEBSOCAT_TMP}"
+echo "${WEBSOCAT_SHA256}  ${WEBSOCAT_TMP}" | sha256sum -c -
+install -m 0755 -o root -g root "${WEBSOCAT_TMP}" /usr/local/bin/websocat
+rm -f "${WEBSOCAT_TMP}"
+trap - EXIT
 
 ##########################################
 ## GNS3 server configuration ##
@@ -529,11 +491,9 @@ chown -R gns3:gns3 /opt/gns3
 ##########################################
 
 log "Installing the GNS3 systemd service"
-if [ "$GNS3_VERSION" == "3" ]
-then
-  # Same service definition as on the GNS3 VM (config/gns3.service):
-  # the server runs from the virtual environment
-  cat <<'EOFI' > /lib/systemd/system/gns3.service
+# Same service definition as on the GNS3 VM (config/gns3.service):
+# the server runs from the virtual environment
+cat <<'EOFI' > /lib/systemd/system/gns3.service
 [Unit]
 Description=GNS3 server
 After=network-online.target
@@ -558,30 +518,6 @@ LimitNOFILE=16384
 [Install]
 WantedBy=multi-user.target
 EOFI
-else
-  cat <<'EOFI' > /lib/systemd/system/gns3.service
-[Unit]
-Description=GNS3 server
-After=network-online.target
-Wants=network-online.target
-Conflicts=shutdown.target
-
-[Service]
-User=gns3
-Group=gns3
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-ExecStartPre=+/bin/mkdir -p /var/log/gns3 /var/run/gns3
-ExecStartPre=+/bin/chown -R gns3:gns3 /var/log/gns3 /var/run/gns3
-ExecStart=/usr/bin/gns3server --log /var/log/gns3/gns3.log --config /etc/gns3/gns3_server.conf
-ExecReload=+/bin/kill -s HUP $MAINPID
-Restart=on-failure
-RestartSec=5
-LimitNOFILE=16384
-
-[Install]
-WantedBy=multi-user.target
-EOFI
-fi
 
 chmod 755 /lib/systemd/system/gns3.service
 chown root:root /lib/systemd/system/gns3.service
@@ -591,14 +527,9 @@ log "Starting the GNS3 service"
 systemctl enable gns3
 systemctl start gns3
 
-log "GNS3 $GNS3_VERSION has been installed with success"
-if [ "$GNS3_VERSION" == "3" ]
-then
-  log "Open the GNS3 web UI on http://<this server IP>:3080 (default login: admin/admin)"
-  log "Change the default admin password afterwards (e.g. via the web UI or PUT /v3/access/users/{user_id} on the API)"
-else
-  log "GNS3 2.2 has no built-in web UI: use the REST API on http://<this server IP>:3080/v2"
-fi
+log "GNS3 server $SERVER_RELEASE has been installed with success"
+log "Open the GNS3 web UI on http://<this server IP>:3080 (default login: admin/admin)"
+log "Change the default admin password afterwards (e.g. via the web UI or PUT /v3/access/users/{user_id} on the API)"
 
 if [ $USE_VPN == 1 ]
 then
