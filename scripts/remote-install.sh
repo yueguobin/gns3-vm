@@ -42,7 +42,7 @@
 
 function help {
   echo "Usage:" >&2
-  echo "--version <2.2|3.1>: Install GNS3 2.2.x from the v2 PPA (default: 3.1, installed with pip)" >&2
+  echo "--version <2.2|3>: Install GNS3 2.2.x from the v2 PPA (default: 3, installed with pip)" >&2
   echo "--server-version <x.y.z>: Install a specific gns3-server release from PyPI (GNS3 3.x only)" >&2
   echo "--with-openvpn: Install OpenVPN" >&2
   echo "--with-iou: Install IOU support" >&2
@@ -62,7 +62,7 @@ function log {
 set -e
 
 # Default: install GNS3 3.x
-GNS3_VERSION="3.1"
+GNS3_VERSION="3"
 
 # Read the options
 USE_VPN=0
@@ -146,14 +146,15 @@ fi
 
 UBUNTU_CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")"
 
-# GNS3 series installed by default: bump when creating a new series branch
+# Install the latest stable GNS3 3.x release on PyPI (pre-releases such as
+# the 3.1 alphas are filtered out): bump when creating a new series branch
 # (master + {series}-{stable,unstable})
-GNS3_SERIES="3.1"
+GNS3_SERIES="3"
 PYPI_GNS3SERVER_JSON_URL="https://pypi.org/pypi/gns3-server/json"
 
-if [ "$GNS3_VERSION" != "2.2" ] && [ "$GNS3_VERSION" != "3.1" ]
+if [ "$GNS3_VERSION" != "2.2" ] && [ "$GNS3_VERSION" != "3" ]
 then
-  echo "Unsupported GNS3 version: $GNS3_VERSION (supported: 2.2, 3.1)"
+  echo "Unsupported GNS3 version: $GNS3_VERSION (supported: 2.2, 3)"
   exit 1
 fi
 
@@ -421,7 +422,7 @@ usermod -aG ubridge gns3
 ## GNS3 server installation ##
 ####################################
 
-if [ "$GNS3_VERSION" == "3.1" ]
+if [ "$GNS3_VERSION" == "3" ]
 then
   log "Installing GNS3 server ${GNS3_SERIES} with pip (GNS3 VM mechanism)"
 
@@ -528,7 +529,7 @@ chown -R gns3:gns3 /opt/gns3
 ##########################################
 
 log "Installing the GNS3 systemd service"
-if [ "$GNS3_VERSION" == "3.1" ]
+if [ "$GNS3_VERSION" == "3" ]
 then
   # Same service definition as on the GNS3 VM (config/gns3.service):
   # the server runs from the virtual environment
@@ -591,10 +592,10 @@ systemctl enable gns3
 systemctl start gns3
 
 log "GNS3 $GNS3_VERSION has been installed with success"
-if [ "$GNS3_VERSION" == "3.1" ]
+if [ "$GNS3_VERSION" == "3" ]
 then
-  log "Open the GNS3 web UI on http://<this server IP>:3080"
-  log "Default web UI login: user 'admin' with an empty password (set a password at first login)"
+  log "Open the GNS3 web UI on http://<this server IP>:3080 (default login: admin/admin)"
+  log "Change the default credentials with default_admin_username / default_admin_password in the [Controller] section of /etc/gns3/gns3_server.conf"
 else
   log "GNS3 2.2 has no built-in web UI: use the REST API on http://<this server IP>:3080/v2"
 fi
