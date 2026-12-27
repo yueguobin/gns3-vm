@@ -595,7 +595,7 @@ log "GNS3 $GNS3_VERSION has been installed with success"
 if [ "$GNS3_VERSION" == "3" ]
 then
   log "Open the GNS3 web UI on http://<this server IP>:3080 (default login: admin/admin)"
-  log "Change the default credentials with default_admin_username / default_admin_password in the [Controller] section of /etc/gns3/gns3_server.conf"
+  log "Change the default admin password afterwards (e.g. via the web UI or PUT /v3/access/users/{user_id} on the API)"
 else
   log "GNS3 2.2 has no built-in web UI: use the REST API on http://<this server IP>:3080/v2"
 fi
