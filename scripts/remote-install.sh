@@ -591,7 +591,13 @@ systemctl enable gns3
 systemctl start gns3
 
 log "GNS3 $GNS3_VERSION has been installed with success"
-log "Connect your GNS3 GUI to this server on port 3080 (Server -> New server -> Remote)"
+if [ "$GNS3_VERSION" == "3.1" ]
+then
+  log "Open the GNS3 web UI on http://<this server IP>:3080"
+  log "Default web UI login: user 'admin' with an empty password (set a password at first login)"
+else
+  log "GNS3 2.2 has no built-in web UI: use the REST API on http://<this server IP>:3080/v2"
+fi
 
 if [ $USE_VPN == 1 ]
 then
