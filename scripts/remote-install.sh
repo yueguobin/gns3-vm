@@ -21,7 +21,7 @@
 # This script implements the GNS3 VM install mechanism outside of the VM.
 # It replaces scripts/remote-install.sh in the gns3-server repository
 # (see https://github.com/GNS3/gns3-server/issues/3362):
-#   - support packages (dynamips, vpcs, ubridge, gns3-iou) come from the GNS3 PPA
+#   - support packages (dynamips, vpcs, ubridge) come from the GNS3 PPA
 #   - GNS3 >= 3.x: the server itself is installed with pip into
 #     /home/gns3/.venv/gns3server-venv, exactly like on the GNS3 VM
 #   - QEMU, Docker and the rest of the dependency set are installed explicitly
@@ -42,33 +42,70 @@ function help {
   echo "Usage:" >&2
   echo "--server-version <x.y.z>: Install a specific gns3-server release from PyPI (default: latest stable 3.x)" >&2
   echo "--with-openvpn: Install OpenVPN" >&2
-  echo "--with-iou: Install IOU support" >&2
-  echo "--with-i386-repository: Add the i386 repositories required by IOU i386 images. This is not needed for recent x86_64 IOU images." >&2
-  echo "--without-kvm: Disable KVM, required if system do not support it (limitation in some hypervisors and cloud providers). Warning: only disable KVM if strictly necessary as this will degrade performance" >&2
-  echo "--without-system-upgrade: Do not upgrade the system" >&2
-  echo "--unstable: Use the GNS3 unstable repository" >&2
   echo "--custom-repository <repository>: Use a custom repository" >&2
   echo "--help: This help" >&2
 }
 
 function log {
-  echo "=> $1" >&2
+  echo "=> [$(date '+%H:%M:%S')] $1" >&2
+}
+
+# Step tracking: every major step is timed and recorded so a summary table
+# can be printed at the end of the installation (and on failure)
+SUMMARY_STEPS=()
+STEP_CURRENT=""
+STEP_STARTED=0
+INSTALL_STARTED=$SECONDS
+
+function step_begin {
+  if [ -n "$STEP_CURRENT" ]
+  then
+    step_end "OK"
+  fi
+  STEP_CURRENT="$1"
+  STEP_STARTED=$SECONDS
+  log "$1"
+}
+
+function step_end {
+  if [ -n "$STEP_CURRENT" ]
+  then
+    SUMMARY_STEPS+=("$(printf '%-44s' "$STEP_CURRENT")|$1|$((SECONDS - STEP_STARTED))")
+    STEP_CURRENT=""
+  fi
+}
+
+function step_skip {
+  SUMMARY_STEPS+=("$(printf '%-44s' "$1")|SKIPPED|0")
+}
+
+function print_summary {
+  echo "" >&2
+  echo "==================== Installation summary ====================" >&2
+  for entry in "${SUMMARY_STEPS[@]}"
+  do
+    IFS='|' read -r name status seconds <<< "$entry"
+    printf '  %s  %-10s %4ss\n' "$name" "$status" "$seconds" >&2
+  done
+  if [ -n "$STEP_CURRENT" ]
+  then
+    printf '  %-44s  %-10s %4ss\n' "$STEP_CURRENT" "FAILED" "$((SECONDS - STEP_STARTED))" >&2
+  fi
+  printf '  %-44s  %-10s %4ss\n' "Total elapsed" "" "$((SECONDS - INSTALL_STARTED))" >&2
+  echo "==============================================================" >&2
 }
 
 # Exit immediately if a command exits with a non-zero status.
 set -e
+# Make failures self-explanatory: report where the script died
+trap 'echo "=> [$(date +%H:%M:%S)] FAILED: error at $0 line $LINENO, see the last command output above" >&2; print_summary' ERR
 
 # Read the options
 USE_VPN=0
-USE_IOU=0
-I386_REPO=0
-DISABLE_KVM=0
-NO_SYSTEM_UPGRADE=0
-UNSTABLE=0
 CUSTOM_REPOSITORY=""
 SERVER_RELEASE=""
 
-TEMP=`getopt -o h --long server-version:,with-openvpn,with-iou,with-i386-repository,without-kvm,without-system-upgrade,unstable,custom-repository:,help -n 'remote-install.sh' -- "$@"`
+TEMP=`getopt -o h --long server-version:,with-openvpn,custom-repository:,help -n 'remote-install.sh' -- "$@"`
 if [ $? != 0 ]
 then
   help
@@ -85,26 +122,6 @@ while true ; do
           ;;
         --with-openvpn)
           USE_VPN=1
-          shift
-          ;;
-        --with-iou)
-          USE_IOU=1
-          shift
-          ;;
-        --with-i386-repository)
-          I386_REPO=1
-          shift
-          ;;
-        --without-kvm)
-          DISABLE_KVM=1
-          shift
-          ;;
-        --without-system-upgrade)
-          NO_SYSTEM_UPGRADE=1
-          shift
-          ;;
-        --unstable)
-          UNSTABLE=1
           shift
           ;;
         --custom-repository)
@@ -142,17 +159,44 @@ UBUNTU_CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENA
 GNS3_SERIES="3"
 PYPI_GNS3SERVER_JSON_URL="https://pypi.org/pypi/gns3-server/json"
 
+# websocat (used by the gns3-server MCP agent console_exec tool; not
+# packaged in Ubuntu): downloaded from the upstream GitHub releases
+WEBSOCAT_VERSION="1.14.1"
+
 export DEBIAN_FRONTEND="noninteractive"
+
+#############################################
+## Connectivity pre-flight checks ##
+#############################################
+
+# Fail early with actionable hints instead of dying deep inside a later step
+
+step_begin "Pre-flight connectivity checks"
+PIP_INDEX="${PIP_INDEX_URL:-https://pypi.org/simple}"
+log "Checking that the pip index ${PIP_INDEX} is reachable"
+if ! curl -fsSL --connect-timeout 10 --max-time 15 "${PIP_INDEX}" -o /dev/null
+then
+  log "WARNING: pip index ${PIP_INDEX} is not reachable"
+  log "WARNING: export PIP_INDEX_URL to a reachable mirror, e.g. https://pypi.tuna.tsinghua.edu.cn/simple"
+fi
+
+log "Checking that github.com is reachable (needed for websocat)"
+if curl -fsSL --connect-timeout 10 --max-time 15 "https://github.com" -o /dev/null
+then
+  log "github.com is reachable"
+else
+  log "WARNING: github.com is not reachable"
+  log "WARNING: the websocat download will fail unless websocat ${WEBSOCAT_VERSION} is already installed in /usr/local/bin"
+  log "WARNING: you can pre-place the websocat binary or set WEBSOCAT_URL_OVERRIDE to a reachable URL"
+fi
+step_end "OK"
 
 log "Updating system packages, installing curl and ca-certificates"
 apt-get update
 apt-get install -y ca-certificates curl
 
-if [ $NO_SYSTEM_UPGRADE == 0 ]
-then
-  log "Upgrading system packages"
-  apt-get upgrade --yes -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
-fi
+log "Upgrading system packages"
+apt-get upgrade --yes -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
 
 ARCH="$(dpkg --print-architecture)"
 if [ "$ARCH" == "arm64" ]
@@ -186,16 +230,13 @@ install -m 0755 -d /etc/apt/keyrings
 ## GNS3 PPA (support packages) ##
 ###########################################
 
+step_begin "GNS3 PPA setup"
+
 if [ -n "$CUSTOM_REPOSITORY" ]
 then
   GNS3_PPA_URI="$CUSTOM_REPOSITORY"
 else
-  if [ $UNSTABLE == 1 ]
-  then
-    GNS3_PPA_URI="https://ppa.launchpadcontent.net/gns3/unstable-v3/ubuntu"
-  else
-    GNS3_PPA_URI="https://ppa.launchpadcontent.net/gns3/ppa-v3/ubuntu"
-  fi
+  GNS3_PPA_URI="https://ppa.launchpadcontent.net/gns3/ppa-v3/ubuntu"
 fi
 
 # Fail early with a clear message if the PPA does not publish this Ubuntu release
@@ -222,10 +263,13 @@ Components: main
 Architectures: ${ARCH}
 Signed-By: /etc/apt/keyrings/gns3-ppa.asc
 EOF
+step_end "OK"
 
 ############################
 ## Docker repository ##
 ############################
+
+step_begin "Docker repository setup"
 
 if [ ! -f "/etc/apt/keyrings/docker.asc" ]
 then
@@ -242,17 +286,19 @@ Components: stable
 Architectures: ${ARCH}
 Signed-By: /etc/apt/keyrings/docker.asc
 EOF
+step_end "OK"
 
 apt-get update
 
-log "Creating user GNS3 with /opt/gns3 for GNS3 files"
+step_begin "GNS3 user and /opt/gns3 directories"
 if ! id gns3 > /dev/null 2>&1
 then
   useradd -m -d /home/gns3 -s /bin/bash gns3
 fi
 mkdir -p /opt/gns3/images /opt/gns3/projects /opt/gns3/appliances /opt/gns3/configs
+step_end "OK"
 
-log "Installing the GNS3 server dependencies"
+step_begin "Installing the GNS3 server dependencies"
 # Python (the server runs from a virtualenv on GNS3 3.x), QEMU and UEFI
 # firmware, support packages from the GNS3 PPA, and the tools required by
 # the server: genisoimage/mtools/e2fsprogs for config extraction,
@@ -263,6 +309,7 @@ apt-get install -y \
   qemu-system-x86 qemu-system-arm qemu-utils cpulimit swtpm \
   ovmf qemu-efi-aarch64 \
   dynamips vpcs ubridge \
+  dnsmasq-base iptables \
   mtools genisoimage e2fsprogs \
   tigervnc-standalone-server \
   tshark wireshark-common
@@ -273,20 +320,271 @@ then
   apt-get install -y binfmt-support qemu-user qemu-user-binfmt
   apt-get install -y libc6:amd64
 fi
+step_end "OK"
 
 ####################
 ## Docker support ##
 ####################
 
-log "Installing Docker"
+step_begin "Docker"
 apt-get install -y docker-ce docker-ce-cli containerd.io
 usermod -aG docker gns3
+step_end "OK"
+
+##########################################
+## GNS3 NAT bridge (NAT node support) ##
+##########################################
+
+# The NAT node requires a dedicated interface. Same as on the GNS3 VM: the
+# gns3br0 bridge (192.168.122.1/24) with its own dnsmasq DHCP server and
+# iptables masquerading rules. libvirt is deliberately not used: the GNS3 VM
+# removes it to avoid conflicts with this bridge (config/install.sh).
+
+step_begin "GNS3 NAT bridge (gns3br0)"
+
+# /etc/gns3 may not exist yet on a fresh install: the server configuration
+# step that creates it runs later in this script (same as the GNS3 VM,
+# config/install.sh: "mkdir -p /etc/gns3" before installing the bridge files)
+install -d -m 700 /etc/gns3
+
+# Bridge parameters (same as the GNS3 VM, config/gns3-bridge.conf)
+cat <<'EOF' > /etc/gns3/gns3-bridge.conf
+BRIDGE_NAME="gns3br0"
+BRIDGE_IP="192.168.122.1/24"
+BRIDGE_SUBNET="192.168.122.0/24"
+BRIDGE_DHCP_RANGE="192.168.122.2,192.168.122.254,255.255.255.0"
+EOF
+chmod 600 /etc/gns3/gns3-bridge.conf
+chown root:root /etc/gns3/gns3-bridge.conf
+
+# Create the bridge with netplan (same as the GNS3 VM,
+# config/gns3vm_bridge_netcfg.yaml). Existing interfaces are untouched.
+mkdir -p /etc/netplan
+cat <<'EOF' > /etc/netplan/60-gns3-nat-bridge.yaml
+network:
+  version: 2
+  renderer: networkd
+  bridges:
+    gns3br0:
+      dhcp4: no
+      addresses:
+        - 192.168.122.1/24
+      parameters:
+        stp: false
+        forward-delay: 0
+EOF
+chmod 600 /etc/netplan/60-gns3-nat-bridge.yaml
+chown root:root /etc/netplan/60-gns3-nat-bridge.yaml
+log "Applying netplan to create the gns3br0 bridge"
+netplan apply || log "Warning: netplan apply failed, the gns3br0 bridge will be created at the next reboot"
+
+# Isolated DNS/DHCP server for the NAT bridge (same as the GNS3 VM,
+# config/gns3-dnsmasq.conf + gns3-dnsmasq.service)
+install -d -m 755 /var/lib/misc
+cat <<'EOF' > /etc/gns3/gns3-dnsmasq.conf
+strict-order
+user=gns3
+except-interface=lo
+bind-dynamic
+interface=gns3br0
+dhcp-range=192.168.122.2,192.168.122.254,255.255.255.0
+dhcp-no-override
+dhcp-authoritative
+dhcp-lease-max=253
+dhcp-leasefile=/var/lib/misc/gns3-dnsmasq.leases
+EOF
+chmod 600 /etc/gns3/gns3-dnsmasq.conf
+chown root:root /etc/gns3/gns3-dnsmasq.conf
+
+# Prevent a system-wide dnsmasq (if installed) from colliding with
+# gns3-dnsmasq (same as the GNS3 VM, apply-gns3-bridge-config.sh)
+if [ -d /etc/dnsmasq.d ]
+then
+  cat <<'EOF' > /etc/dnsmasq.d/gns3
+bind-interfaces
+except-interface=gns3br0
+EOF
+fi
+
+cat <<'EOF' > /etc/systemd/system/gns3-dnsmasq.service
+[Unit]
+Description=Isolated DNS/DHCP server for GNS3 NAT Bridge
+After=network.target
+
+[Service]
+Type=forking
+ExecStart=/usr/sbin/dnsmasq --conf-file=/etc/gns3/gns3-dnsmasq.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 755 /etc/systemd/system/gns3-dnsmasq.service
+chown root:root /etc/systemd/system/gns3-dnsmasq.service
+
+# iptables rules for the NAT bridge: DNS/DHCP allowed on the bridge, bridge
+# subnet reaches the outside world with masquerading (same as the GNS3 VM,
+# config/gns3-bridge.sh + gns3-bridge.service)
+cat <<'EOF' > /usr/local/bin/gns3-bridge
+#!/usr/bin/env bash
+set -e
+
+# Source central config if not already exported by systemd
+[ -f /etc/gns3/gns3-bridge.conf ] && source /etc/gns3/gns3-bridge.conf
+
+BRIDGE="${BRIDGE_NAME:-gns3br0}"
+SUBNET="${BRIDGE_SUBNET:-192.168.122.0/24}"
+
+case "$1" in
+  start)
+    iptables -N GNS3_IN
+    iptables -N GNS3_OUT
+    iptables -N GNS3_FWX
+    iptables -N GNS3_FWI
+    iptables -N GNS3_FWO
+    iptables -t nat -N GNS3_PRT
+
+    iptables -A INPUT -j GNS3_IN
+    iptables -A OUTPUT -j GNS3_OUT
+    iptables -A FORWARD -j GNS3_FWX
+    iptables -A FORWARD -j GNS3_FWI
+    iptables -A FORWARD -j GNS3_FWO
+    iptables -t nat -A POSTROUTING -j GNS3_PRT
+
+    # GNS3_IN: Allow inbound DNS (53) and DHCP server (67) requests on the bridge
+    iptables -A GNS3_IN -i "$BRIDGE" -p udp --dport 53 -j ACCEPT
+    iptables -A GNS3_IN -i "$BRIDGE" -p tcp --dport 53 -j ACCEPT
+    iptables -A GNS3_IN -i "$BRIDGE" -p udp --dport 67 -j ACCEPT
+    iptables -A GNS3_IN -i "$BRIDGE" -p tcp --dport 67 -j ACCEPT
+
+    # GNS3_OUT: Allow outbound DNS (53) and DHCP client (68) responses from the host
+    iptables -A GNS3_OUT -o "$BRIDGE" -p udp --dport 53 -j ACCEPT
+    iptables -A GNS3_OUT -o "$BRIDGE" -p tcp --dport 53 -j ACCEPT
+    iptables -A GNS3_OUT -o "$BRIDGE" -p udp --dport 68 -j ACCEPT
+    iptables -A GNS3_OUT -o "$BRIDGE" -p tcp --dport 68 -j ACCEPT
+
+    # GNS3_FWX: Allow intra-bridge communication (VM to VM on the same bridge)
+    iptables -A GNS3_FWX -i "$BRIDGE" -o "$BRIDGE" -j ACCEPT
+
+    # GNS3_FWI: Allow incoming traffic back to the subnet ONLY if established/related
+    iptables -A GNS3_FWI -d "$SUBNET" -o "$BRIDGE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    iptables -A GNS3_FWI -o "$BRIDGE" -j REJECT --reject-with icmp-port-unreachable
+
+    # GNS3_FWO: Allow outbound traffic originating from the bridge subnet
+    iptables -A GNS3_FWO -s "$SUBNET" -i "$BRIDGE" -j ACCEPT
+    iptables -A GNS3_FWO -i "$BRIDGE" -j REJECT --reject-with icmp-port-unreachable
+
+    # GNS3_PRT: Outbound masquerading
+    iptables -t nat -A GNS3_PRT -s "$SUBNET" -d 224.0.0.0/24 -j RETURN
+    iptables -t nat -A GNS3_PRT -s "$SUBNET" -d 255.255.255.255/32 -j RETURN
+    iptables -t nat -A GNS3_PRT -s "$SUBNET" -p tcp ! -d "$SUBNET" -j MASQUERADE --to-ports 1024-65535
+    iptables -t nat -A GNS3_PRT -s "$SUBNET" -p udp ! -d "$SUBNET" -j MASQUERADE --to-ports 1024-65535
+    iptables -t nat -A GNS3_PRT -s "$SUBNET" ! -d "$SUBNET" -j MASQUERADE
+    ;;
+
+  stop)
+    iptables -D INPUT -j GNS3_IN || true
+    iptables -D OUTPUT -j GNS3_OUT || true
+    iptables -D FORWARD -j GNS3_FWX || true
+    iptables -D FORWARD -j GNS3_FWI || true
+    iptables -D FORWARD -j GNS3_FWO || true
+    iptables -t nat -D POSTROUTING -j GNS3_PRT || true
+
+    iptables -F GNS3_IN || true
+    iptables -F GNS3_OUT || true
+    iptables -F GNS3_FWX || true
+    iptables -F GNS3_FWI || true
+    iptables -F GNS3_FWO || true
+    iptables -t nat -F GNS3_PRT || true
+
+    iptables -X GNS3_IN || true
+    iptables -X GNS3_OUT || true
+    iptables -X GNS3_FWX || true
+    iptables -X GNS3_FWI || true
+    iptables -X GNS3_FWO || true
+    iptables -t nat -X GNS3_PRT || true
+    ;;
+
+  *)
+    echo "Usage: $0 {start|stop}"
+    exit 1
+    ;;
+esac
+EOF
+chmod 755 /usr/local/bin/gns3-bridge
+chown root:root /usr/local/bin/gns3-bridge
+
+cat <<'EOF' > /etc/systemd/system/gns3-bridge.service
+[Unit]
+Description=GNS3 NAT bridge service
+After=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/gns3/gns3-bridge.conf
+ExecStart=/usr/local/bin/gns3-bridge start
+ExecStop=/usr/local/bin/gns3-bridge stop
+
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 755 /etc/systemd/system/gns3-bridge.service
+chown root:root /etc/systemd/system/gns3-bridge.service
+
+# Enable IP forwarding permanently for the NAT bridge (same as the GNS3 VM,
+# config/40-ip-forwarding.conf)
+cat <<'EOF' > /etc/sysctl.d/40-ip-forwarding.conf
+# 40-ip-forwarding.conf - Enable IP forwarding permanently for the GNS3 NAT bridge to communicate with the host and the internet
+# Installed to /etc/sysctl.d/40-ip-forwarding.conf
+#
+
+# Enable packet forwarding for IPv4
+net.ipv4.ip_forward=1
+# Enable packet forwarding for IPv6
+net.ipv6.conf.all.forwarding=1
+EOF
+chmod 644 /etc/sysctl.d/40-ip-forwarding.conf
+chown root:root /etc/sysctl.d/40-ip-forwarding.conf
+sysctl -p /etc/sysctl.d/40-ip-forwarding.conf > /dev/null || true
+
+# Disable iptables filtering of bridged traffic: when br_netfilter is loaded
+# (e.g. by Docker) traffic between GNS3 nodes on the bridge would otherwise
+# hit the host firewall rules (same as the GNS3 VM, config/99-gns3-bridge.conf)
+cat <<'EOF' > /etc/sysctl.d/99-gns3-bridge.conf
+# 99-gns3-bridge.conf - Disable iptables filtering of bridged traffic
+# Installed to /etc/sysctl.d/99-gns3-bridge.conf
+#
+# Without this, traffic on GNS3 bridges (e.g. the Cloud node) is passed to
+# the host's iptables/nftables rules when the br_netfilter module is loaded
+# (e.g. by Docker), which can drop or mangle traffic between GNS3 nodes.
+net.bridge.bridge-nf-call-iptables = 0
+net.bridge.bridge-nf-call-ip6tables = 0
+net.bridge.bridge-nf-call-arptables = 0
+EOF
+chmod 644 /etc/sysctl.d/99-gns3-bridge.conf
+chown root:root /etc/sysctl.d/99-gns3-bridge.conf
+sysctl -p /etc/sysctl.d/99-gns3-bridge.conf > /dev/null 2>&1 || true
+
+log "Enabling and starting the NAT bridge services (gns3-bridge, gns3-dnsmasq)"
+systemctl daemon-reload
+systemctl enable gns3-bridge
+systemctl enable gns3-dnsmasq
+systemctl start gns3-bridge
+systemctl start gns3-dnsmasq
+step_end "OK"
 
 ##################
 ## Qemu support ##
 ##################
 
-# Add GNS3 to the kvm group
+step_begin "QEMU / KVM support"
+
+# Add GNS3 to the kvm group. Unlike the GNS3 VM cloud image, a bare server
+# does not always have the kvm group (the resolute qemu packages do not
+# create it)
+getent group kvm > /dev/null || groupadd --system kvm
 usermod -aG kvm gns3
 
 # Configure KVM options (same as the GNS3 VM, see https://github.com/GNS3/gns3-vm/issues/128)
@@ -312,10 +610,13 @@ then
   chmod 644 /etc/apparmor.d/local/usr.bin.swtpm
   service apparmor restart > /dev/null 2>&1 || true
 fi
+step_end "OK"
 
 ########################################
 ## XRd (containerized IOS XR) support ##
 ########################################
+
+step_begin "XRd (IOS XR) system tuning"
 
 cat <<'EOF' > /etc/sysctl.d/99-gns3-xrd.conf
 # 99-gns3-xrd.conf - System requirements for Cisco XRd (containerized IOS XR)
@@ -332,7 +633,7 @@ net.core.rmem_max = 67108864
 net.core.wmem_max = 67108864
 net.core.netdev_max_backlog = 300000
 net.core.optmem_max = 67108864
-net.ipv4.udp_mem = "186564 248755 373128"
+net.ipv4.udp_mem = 186564 248755 373128
 EOF
 chmod 644 /etc/sysctl.d/99-gns3-xrd.conf
 chown root:root /etc/sysctl.d/99-gns3-xrd.conf
@@ -348,30 +649,9 @@ EOF
 chmod 644 /etc/modules-load.d/fuse.conf
 chown root:root /etc/modules-load.d/fuse.conf
 modprobe fuse || true
+step_end "OK"
 
-#################
-## IOU support ##
-#################
-
-if [ $USE_IOU == 1 ]
-then
-  log "Setting up IOU support"
-  if [ $I386_REPO == 1 ]
-  then
-    log "Enabling i386 architecture for IOU support"
-    dpkg --add-architecture i386
-    apt-get update
-  fi
-
-  apt-get install -y gns3-iou
-
-  # Force the host name to gns3vm (must match the hostname in the iourc license file)
-  echo gns3vm > /etc/hostname
-  hostname gns3vm
-
-  # Force hostid for IOU
-  dd if=/dev/zero bs=4 count=1 of=/etc/hostid
-fi
+step_begin "System tuning (qlen, ubridge group)"
 
 # System tuning for IOU support (same as the GNS3 VM)
 cat <<'EOF' > /etc/sysctl.d/50-qlen_gns3.conf
@@ -383,14 +663,16 @@ chmod 644 /etc/sysctl.d/50-qlen_gns3.conf
 chown root:root /etc/sysctl.d/50-qlen_gns3.conf
 sysctl -p /etc/sysctl.d/50-qlen_gns3.conf > /dev/null || true
 
-# Add GNS3 to the ubridge group
+# Add GNS3 to the ubridge group (create the group if missing, same guard as kvm)
+getent group ubridge > /dev/null || groupadd --system ubridge
 usermod -aG ubridge gns3
+step_end "OK"
 
 ####################################
 ## GNS3 server installation ##
 ####################################
 
-log "Installing GNS3 server with pip (GNS3 VM mechanism)"
+step_begin "gns3-server install (pip)"
 
 # Install jq to query the PyPI metadata
 apt-get install -y jq
@@ -428,10 +710,12 @@ python3 -m pip install --upgrade $PIP_PROXY pip wheel setuptools
 python3 -m pip install $PIP_PROXY "gns3-server[ai-features]==${SERVER_RELEASE}" || \
   python3 -m pip install $PIP_PROXY "gns3-server==${SERVER_RELEASE}"
 chown -R gns3:gns3 /home/gns3/.venv
+step_end "OK"
 
 # Install websocat (not packaged in Ubuntu): use the upstream static musl
-# binary from GitHub releases (same as the GNS3 VM)
-WEBSOCAT_VERSION="1.14.1"
+# binary from GitHub releases (same as the GNS3 VM). It is only used by the
+# gns3-server MCP agent console_exec tool: skip the download when a matching
+# version is already installed, and allow overriding the download URL
 case "$ARCH" in
   amd64)
     WEBSOCAT_TARGET="x86_64-unknown-linux-musl"
@@ -446,20 +730,30 @@ case "$ARCH" in
     exit 1
     ;;
 esac
-WEBSOCAT_URL="https://github.com/vi/websocat/releases/download/v${WEBSOCAT_VERSION}/websocat.${WEBSOCAT_TARGET}"
-WEBSOCAT_TMP="$(mktemp)"
-trap 'rm -f "${WEBSOCAT_TMP}"' EXIT
-curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 30 "${WEBSOCAT_URL}" -o "${WEBSOCAT_TMP}"
-echo "${WEBSOCAT_SHA256}  ${WEBSOCAT_TMP}" | sha256sum -c -
-install -m 0755 -o root -g root "${WEBSOCAT_TMP}" /usr/local/bin/websocat
-rm -f "${WEBSOCAT_TMP}"
-trap - EXIT
+
+step_begin "websocat ${WEBSOCAT_VERSION}"
+if [ -x /usr/local/bin/websocat ] && /usr/local/bin/websocat --version 2>/dev/null | grep -q "^websocat ${WEBSOCAT_VERSION}$"
+then
+  log "websocat ${WEBSOCAT_VERSION} is already installed, skipping the download"
+  step_end "INSTALLED"
+else
+  log "Installing websocat ${WEBSOCAT_VERSION} (${WEBSOCAT_TARGET})"
+  WEBSOCAT_URL="${WEBSOCAT_URL_OVERRIDE:-https://github.com/vi/websocat/releases/download/v${WEBSOCAT_VERSION}/websocat.${WEBSOCAT_TARGET}}"
+  WEBSOCAT_TMP="$(mktemp)"
+  trap 'rm -f "${WEBSOCAT_TMP}"' EXIT
+  curl -fSL --retry 3 --retry-delay 2 --connect-timeout 30 "${WEBSOCAT_URL}" -o "${WEBSOCAT_TMP}"
+  echo "${WEBSOCAT_SHA256}  ${WEBSOCAT_TMP}" | sha256sum -c -
+  install -m 0755 -o root -g root "${WEBSOCAT_TMP}" /usr/local/bin/websocat
+  rm -f "${WEBSOCAT_TMP}"
+  trap - EXIT
+  step_end "OK"
+fi
 
 ##########################################
 ## GNS3 server configuration ##
 ##########################################
 
-log "Setting up the GNS3 server configuration"
+step_begin "GNS3 server configuration"
 mkdir -p /etc/gns3
 cat <<'EOFC' > /etc/gns3/gns3_server.conf
 [Server]
@@ -470,27 +764,28 @@ projects_path = /opt/gns3/projects
 appliances_path = /opt/gns3/appliances
 configs_path = /opt/gns3/configs
 report_errors = True
+default_nat_interface = gns3br0
 
 [Qemu]
 enable_hardware_acceleration = True
 require_hardware_acceleration = True
 EOFC
 
-if [ $DISABLE_KVM == 1 ]
-then
-  log "Disabling KVM support"
-  sed -i 's/hardware_acceleration = True/hardware_acceleration = False/g' /etc/gns3/gns3_server.conf
-fi
-
 chown -R gns3:gns3 /etc/gns3
 chmod -R 700 /etc/gns3
+# Keep the NAT bridge configuration files root-owned and private
+# (same as the GNS3 VM, config/install.sh): the blanket chmod above
+# would otherwise make them gns3:gns3 700
+chown root:root /etc/gns3/gns3-bridge.conf /etc/gns3/gns3-dnsmasq.conf
+chmod 600 /etc/gns3/gns3-bridge.conf /etc/gns3/gns3-dnsmasq.conf
 chown -R gns3:gns3 /opt/gns3
+step_end "OK"
 
 ##########################################
 ## GNS3 systemd service ##
 ##########################################
 
-log "Installing the GNS3 systemd service"
+step_begin "GNS3 systemd service"
 # Same service definition as on the GNS3 VM (config/gns3.service):
 # the server runs from the virtual environment
 cat <<'EOFI' > /lib/systemd/system/gns3.service
@@ -526,14 +821,16 @@ systemctl daemon-reload
 log "Starting the GNS3 service"
 systemctl enable gns3
 systemctl start gns3
+step_end "OK"
 
 log "GNS3 server $SERVER_RELEASE has been installed with success"
 log "Open the GNS3 web UI on http://<this server IP>:3080 (default login: admin/admin)"
 log "Change the default admin password afterwards (e.g. via the web UI or PUT /v3/access/users/{user_id} on the API)"
+log "The NAT node connects through the gns3br0 bridge (192.168.122.1/24, DHCP and masquerading included)"
 
 if [ $USE_VPN == 1 ]
 then
-  log "Setting up OpenVPN"
+  step_begin "OpenVPN support"
 
   log "Changing the GNS3 server configuration to listen on VPN interface"
   sed -i 's/host = 0.0.0.0/host = 172.16.253.1/' /etc/gns3/gns3_server.conf
@@ -647,4 +944,12 @@ EOFNGINX
   set -e
 
   log "Please download http://$MY_IP_ADDR:8003/$UUID/$HOSTNAME.ovpn to setup your OpenVPN client after rebooting the server"
+  step_end "OK"
 fi
+
+if [ $USE_VPN == 0 ]
+then
+  step_skip "OpenVPN support"
+fi
+
+print_summary
